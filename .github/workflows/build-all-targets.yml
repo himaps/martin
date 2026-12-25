@@ -8,7 +8,14 @@ name: Build all release targets
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ci/all-release-targets]
 
+concurrency:
+  group: build-all-targets
+  cancel-in-progress: false
+
+permissions: {}
 
 jobs:
 
