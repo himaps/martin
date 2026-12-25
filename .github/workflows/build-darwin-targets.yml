@@ -1,9 +1,14 @@
-# Recovery lane: build only the two aarch64-apple-darwin targets. The shared
-# free-tier macOS runners get spot-reclaimed around the 15-minute mark, which
-# cancelled these jobs in full-matrix runs; retrying them alone is cheap. The
-# artifact names match what build-binary.yml uploads, so the package-release
-# workflow can pick them up cross-run.
-name: Build darwin targets
+# Recovery lane: cross-compile the two aarch64-apple-darwin targets on an
+# ubuntu runner, because the shared free-tier macOS runners kill every job at
+# exactly 15 minutes (spot/quota reclamation), five attempts in a row. Uses
+# the same cargo-zigbuild + zig 0.17.0 toolchain the official musl/FreeBSD
+# builds use, and mirrors build-binary.yml's steps: same RUSTFLAGS, same
+# artifact names (build-<target>), same justfile recipes. NOTE: unlike the
+# official native darwin builds these are not produced on macOS runners; the
+# plain archive matches the official feature set exactly, the -full archive
+# additionally builds `rendering` explicitly (the zig recipe builds stable
+# features only).
+name: Build darwin targets (zig cross)
 
 on:
   workflow_dispatch:
@@ -16,9 +21,68 @@ permissions:
 
 jobs:
   build-darwin:
-    uses: $/.github/workflows/build-binary.yml
-    with: { target: aarch64-apple-darwin, os: macos-latest }
+    name: Cross aarch64-apple-darwin (plain)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install Rust, just and cargo-zigbuild
+        uses: $/.github/actions/setup-rust
+        with: { tools: 'just,cargo-zigbuild', cache: false }
+      - name: Install zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with: { version: '0.17.0', use-cache: false }
+      - name: Rust Versions
+        run: rustc --version && cargo --version
+      - name: Build aarch64-apple-darwin (plain)
+        run: just build-release-zig aarch64-apple-darwin
+      - name: Move artefacts
+        run: just move-artifacts aarch64-apple-darwin
+      - name: Save build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-aarch64-apple-darwin
+          path: target_releases/
 
   build-darwin-full:
-    uses: $/.github/workflows/build-binary.yml
-    with: { target: aarch64-apple-darwin, os: macos-latest, full: true }
+    name: Cross aarch64-apple-darwin (full)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      # stable_features + rendering, matching the official -full feature set
+      FULL_FEATURES: 'cog,lambda,mbtiles,metrics,ogcapi,osm,passthrough,pmtiles,postgres,processing,resources,shapefile,tui,webui,rendering'
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install Rust, just and cargo-zigbuild
+        uses: $/.github/actions/setup-rust
+        with: { tools: 'just,cargo-zigbuild', cache: false }
+      - name: Install zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with: { version: '0.17.0', use-cache: false }
+      - name: Rust Versions
+        run: rustc --version && cargo --version
+      - name: Build mbtiles
+        run: |
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS='-C strip=symbols -A linker_messages'
+          cargo zigbuild --release --target aarch64-apple-darwin --package mbtiles --locked
+      - name: Build martin (full)
+        run: |
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS='-C strip=symbols -A linker_messages'
+          cargo zigbuild --release --target aarch64-apple-darwin --package martin --locked --no-default-features --features "$FULL_FEATURES"
+      - name: Move artefacts (martin only, like -full targets)
+        run: |
+          mkdir -p target_releases
+          mv target/aarch64-apple-darwin/release/martin target_releases/
+      - name: Save build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-aarch64-apple-darwin-full
+          path: target_releases/
