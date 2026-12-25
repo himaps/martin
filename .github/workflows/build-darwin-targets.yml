@@ -36,6 +36,15 @@ jobs:
       - name: Install zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with: { version: '0.17.0', use-cache: false }
+      - name: Install macOS SDK for framework linking
+        run: |
+          set -euo pipefail
+          cd /opt
+          curl -sL -o sdk.tar.xz https://github.com/joseluisq/MacOSX-SDKs/releases/download/26.1/MacOSX26.1.sdk.tar.xz
+          grep MacOSX26.1.sdk.tar.xz <(curl -sL https://github.com/joseluisq/MacOSX-SDKs/releases/download/26.1/sha256sum.txt) | sha256sum -c -
+          tar xf sdk.tar.xz && rm sdk.tar.xz
+          echo "SDKROOT=/opt/MacOSX26.1.sdk" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
       - name: Rust Versions
         run: rustc --version && cargo --version
       - name: Build aarch64-apple-darwin (plain)
@@ -67,6 +76,15 @@ jobs:
       - name: Install zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with: { version: '0.17.0', use-cache: false }
+      - name: Install macOS SDK for framework linking
+        run: |
+          set -euo pipefail
+          cd /opt
+          curl -sL -o sdk.tar.xz https://github.com/joseluisq/MacOSX-SDKs/releases/download/26.1/MacOSX26.1.sdk.tar.xz
+          grep MacOSX26.1.sdk.tar.xz <(curl -sL https://github.com/joseluisq/MacOSX-SDKs/releases/download/26.1/sha256sum.txt) | sha256sum -c -
+          tar xf sdk.tar.xz && rm sdk.tar.xz
+          echo "SDKROOT=/opt/MacOSX26.1.sdk" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
       - name: Rust Versions
         run: rustc --version && cargo --version
       - name: Build mbtiles
