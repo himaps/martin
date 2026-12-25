@@ -1,0 +1,21 @@
+# Recovery lane: build only the two aarch64-apple-darwin targets. The shared
+# free-tier macOS runners get spot-reclaimed around the 15-minute mark, which
+# cancelled these jobs in full-matrix runs; retrying them alone is cheap. The
+# artifact names match what build-binary.yml uploads, so the package-release
+# workflow can pick them up cross-run.
+name: Build darwin targets
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-darwin:
+    uses: $/.github/workflows/build-binary.yml
+    with: { target: aarch64-apple-darwin, os: macos-latest }
+
+  build-darwin-full:
+    uses: $/.github/workflows/build-binary.yml
+    with: { target: aarch64-apple-darwin, os: macos-latest, full: true }
