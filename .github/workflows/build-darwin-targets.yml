@@ -87,6 +87,8 @@ jobs:
           echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
       - name: Rust Versions
         run: rustc --version && cargo --version
+      - name: Add rust target
+        run: rustup target add aarch64-apple-darwin
       - name: Build mbtiles
         run: |
           export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS='-C strip=symbols -A linker_messages'
