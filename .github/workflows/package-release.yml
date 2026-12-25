@@ -62,14 +62,14 @@ jobs:
           mkdir -p target
           for id in $(tr ',' ' ' <<< "$RUN_IDS"); do
             echo "Downloading build-* artifacts from run $id"
-            for a in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" --paginate \
-                       --jq '.artifacts[] | select(.name | startswith("build-")) | "\(.name) \(.id)"'); do
-              name=${a% *}; aid=${a#* }
+            while read -r name aid; do
+              [ -n "$name" ] || continue
               echo "  $name ($aid)"
               gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$name.zip"
               unzip -q -o "$name.zip" -d "target/$name"
               rm "$name.zip"
-            done
+            done < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" --paginate \
+                     --jq '.artifacts[] | select(.name | startswith("build-")) | "\(.name) \(.id)"')
           done
           ls -la target/
 
