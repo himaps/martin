@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     permissions:
+      actions: read
       contents: write
       id-token: write
       attestations: write
