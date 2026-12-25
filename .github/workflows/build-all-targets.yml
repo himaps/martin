@@ -1,0 +1,162 @@
+# Build every release target with the official build-binary.yml reusable
+# workflow (same runner labels, zig version, flags and packaging as
+# rust.yml + release.yml use for a martin-v* release), then package the
+# result with the official justfile recipes and attach it to a *draft*
+# release plus a workflow artifact. A draft release does not fire the
+# `release: published` event, so ci.yml does not re-run the whole matrix.
+name: Build all release targets
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/all-release-targets]
+
+concurrency:
+  group: build-all-targets
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build-windows:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: x86_64-pc-windows-msvc, os: windows-latest }
+
+  build-windows-full:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: x86_64-pc-windows-msvc, os: windows-latest, full: true }
+
+  build-linux-gnu:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, pgo: true }
+
+  build-linux-gnu-full:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, full: true }
+
+  build-linux-gnu-arm:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, pgo: true }
+
+  build-linux-gnu-arm-full:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, full: true }
+
+  build-linux-musl:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: x86_64-unknown-linux-musl, os: ubuntu-26.04, zig: true }
+
+  build-linux-musl-legacycpu:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: x86_64-unknown-linux-musl, os: ubuntu-26.04, zig: true, legacy_cpu: true }
+
+  build-linux-musl-arm:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: aarch64-unknown-linux-musl, os: ubuntu-26.04, zig: true }
+
+  build-freebsd:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: x86_64-unknown-freebsd, os: ubuntu-26.04, zig: true }
+
+  build-freebsd-legacycpu:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: x86_64-unknown-freebsd, os: ubuntu-26.04, zig: true, legacy_cpu: true }
+
+  build-freebsd-arm:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: aarch64-unknown-freebsd, os: ubuntu-26.04, zig: true }
+
+  build-darwin:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: aarch64-apple-darwin, os: macos-latest }
+
+  build-darwin-full:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: aarch64-apple-darwin, os: macos-latest, full: true }
+
+  build-deb:
+    uses: ./.github/workflows/build-binary.yml
+    with: { target: debian-x86_64, os: ubuntu-22.04 }
+
+  package:
+    name: Package and attach to draft release
+    needs:
+      - build-windows
+      - build-windows-full
+      - build-linux-gnu
+      - build-linux-gnu-full
+      - build-linux-gnu-arm
+      - build-linux-gnu-arm-full
+      - build-linux-musl
+      - build-linux-musl-legacycpu
+      - build-linux-musl-arm
+      - build-freebsd
+      - build-freebsd-legacycpu
+      - build-freebsd-arm
+      - build-darwin
+      - build-darwin-full
+      - build-deb
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      RELEASE_TAG_NAME: fontfix-martin-v2.1.0
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/setup-rust
+        with: { tools: 'just,cargo-cyclonedx' }
+      - name: Download syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - name: Put syft on the PATH
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: dirname "$SYFT_CMD" >> "$GITHUB_PATH"
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          output-file: martin.spdx.json
+          format: spdx-json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: 'build-*', path: 'target' }
+
+      - name: Package
+        run: |
+          set -x
+
+          for dir in target/build-*; do
+            target="${dir#target/build-}"
+            mv "$dir" "target/$target"
+            just package-assets "$target"
+          done
+
+      - name: Attest build provenance
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with: { subject-path: 'target/files/*' }
+      - name: Copy the attestation bundle
+        run: cp "${{ steps.attest.outputs.bundle-path }}" target/provenance.json
+
+      - name: Create the draft release with all archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG_NAME" \
+            --draft --latest=false \
+            --target "$GITHUB_SHA" \
+            --title "Martin 2.1.0 + non-ASCII font path fix (CI build)" \
+            --notes "Built by build-all-targets.yml from commit $GITHUB_SHA (branch ${{ github.ref_name }}). Contains the fix(fonts) commit: open font files through a memory mapping when the path is not ASCII-safe. This is a draft release: publishing it later will trigger the normal ci.yml run on this fork." \
+            target/files/*
+
+      - name: Save the packaged binaries as a workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: 'release-files', path: 'target/files/*' }
