@@ -7,6 +7,9 @@ name: Build darwin targets
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ci/all-release-targets]
+    paths: [.github/workflows/build-darwin-targets.yml]
 
 permissions:
   contents: read
