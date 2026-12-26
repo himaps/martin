@@ -15,6 +15,7 @@
 //! let font_data = sources.get_font_range("Arial,Helvetica", 0, 255).unwrap();
 //! ```
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::{self, Debug};
@@ -25,10 +26,11 @@ use bit_set::BitSet;
 use dashmap::{DashMap, Entry};
 use itertools::Itertools as _;
 use jiff::Timestamp;
+#[cfg(windows)]
 use memmap2::Mmap;
-use pbf_font_tools::freetype::{Face, Library, ffi};
+use pbf_font_tools::freetype::{Face, Library};
 use pbf_font_tools::prost::Message as _;
-use pbf_font_tools::{Fontstack, Glyphs, render_sdf_glyph};
+use pbf_font_tools::{Fontstack, Glyph, Glyphs, render_sdf_glyph};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use strum::VariantNames as _;
@@ -78,7 +80,7 @@ type GetGlyphInfo = (BitSet, u32, Vec<(usize, usize)>, usize, usize);
 /// Extracts available codepoints from a font face.
 ///
 /// Returns `None` if the font contains no usable glyphs.
-fn get_available_codepoints(face: &Face) -> Option<GetGlyphInfo> {
+fn get_available_codepoints<BYTES>(face: &Face<BYTES>) -> Option<GetGlyphInfo> {
     let mut codepoints = BitSet::new();
     let mut spans = Vec::new();
     let mut first: Option<usize> = None;
@@ -358,20 +360,13 @@ impl FontSources {
             }
 
             let face = open_face(&lib, &font.path, font.face_index, font.data.as_ref())?;
-
-            // FreeType conventions: char width or height of zero means "use the same value"
-            // and setting both resolution values to zero results in the default value
-            // of 72 dpi.
-            //
-            // See https://www.freetype.org/freetype2/docs/reference/ft2-base_interface.html#ft_set_char_size
-            // and https://www.freetype.org/freetype2/docs/tutorial/step1.html for details.
-            face.set_char_size(0, CHAR_HEIGHT, 0, 0)?;
+            face.set_char_size()?;
 
             for codepoint in start..=end {
                 if !font.codepoints.contains(codepoint as usize) || !supplied.insert((codepoint - start) as usize) {
                     continue;
                 }
-                let g = render_sdf_glyph(&face, codepoint, BUFFER_SIZE, RADIUS, CUTOFF)?;
+                let g = face.render_glyph(codepoint)?;
                 stack.glyphs.push(g);
             }
         }
@@ -405,47 +400,97 @@ fn check_range(start: u32, end: u32) -> Result<(), FontError> {
     Ok(())
 }
 
-/// A font file mapped into memory, for fonts that `FreeType` cannot open by path.
+/// The contents of a font file that `FreeType` cannot open by path, shared by every face of that file.
 ///
 /// `FreeType`'s Windows build treats the file name it is given as an ANSI string in the active code
 /// page rather than UTF-8, so a non-ASCII path (e.g. `C:\字体\思源黑体.ttf`) fails with
 /// `CannotOpenResource`. `freetype-rs` additionally rejects non-UTF-8 `OsStr` paths on every platform.
-/// Opening the file ourselves and handing `FT_New_Memory_Face` a pointer to the mapping sidesteps
-/// path encoding entirely, and - unlike reading the file into a `Vec` - it does not copy the font:
-/// the pages stay file-backed, so all faces of a file share them and the OS can drop them under
-/// memory pressure. Only fonts whose path failed are mapped, so ASCII-only font directories pay
-/// nothing.
+/// Opening the file ourselves and handing its bytes to `FreeType` sidesteps path encoding entirely.
+/// Only fonts whose path failed are loaded this way, so ASCII-only font directories pay nothing.
+///
+/// `FreeType` keeps reading these bytes until the last face of the file is destroyed, and they must not
+/// change or go away before that. So every face made from a `FontData` owns a clone of it, see
+/// [`FontFace::InMemory`], and the bytes are kept in a way that stops anything else from changing them:
+///
+/// - On Windows the file is mapped into memory read-only, which copies nothing. The file is opened
+///   denying write and delete sharing, and that handle stays open for as long as the mapping lives, so
+///   no other process can modify, truncate, replace or delete the file in the meantime.
+/// - Elsewhere the file is read into memory. Nothing there stops another process from truncating or
+///   overwriting a mapped file, and touching a page that is no longer backed by the file crashes the
+///   process.
 #[derive(Clone)]
-struct FontData {
-    /// Read-only mapping of the font file, shared by every face of that file.
-    map: Arc<Mmap>,
-    /// Length of `map`, already narrowed to the width `FT_New_Memory_Face` takes.
-    len: ffi::FT_Long,
-}
+struct FontData(Arc<FontBytes>);
 
-impl FontData {
-    #[expect(
-        unsafe_code,
-        reason = "`memmap2` has no safe constructor; the mapping is read-only and stays mapped for the server's lifetime"
-    )]
-    fn open(path: &Path) -> std::io::Result<Self> {
-        let file = std::fs::File::open(path)?;
-        // SAFETY: the mapping is read-only. `memmap2` requires that the file is not modified or
-        // truncated while it is mapped, which holds for a font file installed for a running server.
-        let map = unsafe { Mmap::map(&file)? };
-        let Ok(len) = ffi::FT_Long::try_from(map.len()) else {
-            return Err(std::io::Error::other("font file is too large for FreeType"));
-        };
-        Ok(Self {
-            map: Arc::new(map),
-            len,
-        })
+impl Borrow<[u8]> for FontData {
+    fn borrow(&self) -> &[u8] {
+        self.0.as_slice()
     }
 }
 
 impl Debug for FontData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "FontData({} bytes)", self.map.len())
+        write!(f, "FontData({} bytes)", self.0.as_slice().len())
+    }
+}
+
+impl FontData {
+    /// Loads a font file the way the platform can keep it unchanged, see the type documentation.
+    fn open(path: &Path) -> std::io::Result<Self> {
+        Ok(Self(Arc::new(FontBytes::open(path)?)))
+    }
+}
+
+/// The bytes behind a [`FontData`]: a file mapped read-only.
+#[cfg(windows)]
+struct FontBytes {
+    map: Mmap,
+    /// Kept open for the sharing mode it was opened with, never read.
+    _file: std::fs::File,
+}
+
+#[cfg(windows)]
+impl FontBytes {
+    #[expect(
+        unsafe_code,
+        reason = "`memmap2::Mmap::map` has no safe constructor; the open file handle keeps the file from changing while it is mapped"
+    )]
+    fn open(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // The Windows SDK calls this `FILE_SHARE_READ`: other processes may still read the file, but
+        // opening it for writing, deleting it or renaming it fails with a sharing violation for as
+        // long as the handle below is open.
+        const SHARE_READ_ONLY: u32 = 0x0000_0001;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_ONLY)
+            .open(path)?;
+        // SAFETY: `Mmap::map` requires that the file is not modified or truncated while it is mapped.
+        // The handle above denies exactly that until the mapping is dropped together with it.
+        let map = unsafe { Mmap::map(&file)? };
+        Ok(Self { map, _file: file })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.map
+    }
+}
+
+/// The bytes behind a [`FontData`]: a copy of the file read into memory.
+#[cfg(not(windows))]
+struct FontBytes {
+    bytes: Box<[u8]>,
+}
+
+#[cfg(not(windows))]
+impl FontBytes {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            bytes: std::fs::read(path)?.into_boxed_slice(),
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -456,7 +501,7 @@ pub struct FontSource {
     id: SourceId,
     /// Path to the font file.
     path: PathBuf,
-    /// Font file contents, present only when the file could not be opened by path.
+    /// The file's contents, present only when `FreeType` cannot open the file by path.
     ///
     /// See [`FontData`] for why this is needed.
     data: Option<FontData>,
@@ -468,44 +513,84 @@ pub struct FontSource {
     catalog_entry: CatalogFontEntry,
 }
 
-/// Opens face `face_index` of a font, from the mapping when the file could not be opened by path.
-fn open_face(lib: &Library, path: &Path, face_index: isize, data: Option<&FontData>) -> Result<Face, FontError> {
-    match data {
-        Some(data) => memory_face(lib, data, face_index),
-        None => Ok(lib.new_face(path, face_index)?),
+/// A `FreeType` face of a font file.
+enum FontFace {
+    /// Opened by `FreeType` itself, which streams the file and keeps nothing of it.
+    ByPath(Face),
+    /// Opened from [`FontData`], which the face owns: the bytes cannot be released before
+    /// `freetype-rs` destroys the face, whatever callers do with their own clones of it.
+    InMemory(Face<FontData>),
+}
+
+impl FontFace {
+    fn num_faces(&self) -> isize {
+        match self {
+            Self::ByPath(face) => face.num_faces() as isize,
+            Self::InMemory(face) => face.num_faces() as isize,
+        }
+    }
+
+    fn family_name(&self) -> Option<String> {
+        match self {
+            Self::ByPath(face) => face.family_name(),
+            Self::InMemory(face) => face.family_name(),
+        }
+    }
+
+    fn style_name(&self) -> Option<String> {
+        match self {
+            Self::ByPath(face) => face.style_name(),
+            Self::InMemory(face) => face.style_name(),
+        }
+    }
+
+    fn codepoints(&self) -> Option<GetGlyphInfo> {
+        match self {
+            Self::ByPath(face) => get_available_codepoints(face),
+            Self::InMemory(face) => get_available_codepoints(face),
+        }
+    }
+
+    fn set_char_size(&self) -> Result<(), FontError> {
+        // FreeType conventions: char width or height of zero means "use the same value"
+        // and setting both resolution values to zero results in the default value
+        // of 72 dpi.
+        //
+        // See https://freetype.org/freetype2/docs/reference/ft2-base_interface.html#ft_set_char_size
+        // and https://freetype.org/freetype2/docs/tutorial/step1.html for details.
+        match self {
+            Self::ByPath(face) => face.set_char_size(0, CHAR_HEIGHT, 0, 0),
+            Self::InMemory(face) => face.set_char_size(0, CHAR_HEIGHT, 0, 0),
+        }?;
+        Ok(())
+    }
+
+    fn render_glyph(&self, codepoint: u32) -> Result<Glyph, FontError> {
+        match self {
+            Self::ByPath(face) => render_sdf_glyph(face, codepoint, BUFFER_SIZE, RADIUS, CUTOFF),
+            Self::InMemory(face) => render_sdf_glyph(face, codepoint, BUFFER_SIZE, RADIUS, CUTOFF),
+        }
+        .map_err(Into::into)
     }
 }
 
-/// Opens a face straight from `data`, never touching the file name.
-#[expect(
-    unsafe_code,
-    reason = "`freetype-rs` exposes no safe way to open a face from a borrowed buffer; the FFI calls \
-              here are the ones `Library::new_memory_face` performs, minus the copy"
-)]
-fn memory_face(lib: &Library, data: &FontData, face_index: isize) -> Result<Face, FontError> {
-    let Ok(face_index) = ffi::FT_Long::try_from(face_index) else {
-        return Err(pbf_font_tools::freetype::Error::InvalidArgument.into());
-    };
-    let mut face = std::ptr::null_mut();
-    // SAFETY: the mapping outlives the returned face - every caller keeps the [`FontSource`] that
-    // owns `data` alive while it uses the face, which is what `FT_New_Memory_Face` requires.
-    let err = unsafe { ffi::FT_New_Memory_Face(lib.raw(), data.map.as_ptr(), data.len, face_index, &raw mut face) };
-    if err != ffi::FT_Err_Ok {
-        return Err(pbf_font_tools::freetype::Error::from(err).into());
-    }
-    // SAFETY: `err` was `FT_Err_Ok`, so `face` is a live face; `Face::from_raw` takes the library
-    // reference the face needs, and the bytes stay alive through `data`.
-    Ok(unsafe { Face::from_raw(lib.raw(), face, None) })
+/// Opens face `face_index` of a font file, from `data` when the file has to be kept in memory.
+fn open_face(lib: &Library, path: &Path, face_index: isize, data: Option<&FontData>) -> Result<FontFace, FontError> {
+    Ok(match data {
+        // The face owns a clone of the data, see [`FontFace::InMemory`].
+        Some(data) => FontFace::InMemory(lib.new_memory_face2(data.clone(), face_index)?),
+        None => FontFace::ByPath(lib.new_face(path, face_index)?),
+    })
 }
 
-/// Opens the first face of a font file, falling back to a memory mapping when `FreeType` cannot open it by path.
+/// Opens the first face of a font file, loading the file into memory when `FreeType` cannot open it by path.
 ///
 /// The fallback covers non-ASCII paths on Windows (see [`FontData`]) and non-UTF-8 paths anywhere.
 /// On success, the returned [`FontData`] is `Some` when the fallback was taken, so that later face
-/// lookups for the same file reuse the same mapping.
-fn open_first_face(lib: &Library, path: &Path) -> Result<(Face, Option<FontData>), FontError> {
+/// lookups for the same file reuse it.
+fn open_first_face(lib: &Library, path: &Path) -> Result<(FontFace, Option<FontData>), FontError> {
     match lib.new_face(path, 0) {
-        Ok(face) => Ok((face, None)),
+        Ok(face) => Ok((FontFace::ByPath(face), None)),
         Err(path_err) => {
             // CannotOpenResource: FreeType could not find the file - typically the ANSI/UTF-8 mismatch
             // on Windows. InvalidPath: the path is not valid UTF-8, which freetype-rs rejects up front.
@@ -516,11 +601,11 @@ fn open_first_face(lib: &Library, path: &Path) -> Result<(Face, Option<FontData>
                 return Err(path_err.into());
             }
             let data = FontData::open(path).map_err(|e| FontError::IoError(e, path.to_path_buf()))?;
-            let face = memory_face(lib, &data, 0)?;
+            let face = open_face(lib, path, 0, Some(&data))?;
             info!(
                 font.path = %path.display(),
-                font.size = data.map.len(),
-                "Opened font from a memory mapping instead of by path ({path_err})",
+                font.size = data.0.as_slice().len(),
+                "Serving font from memory because FreeType cannot open it by path ({path_err})",
             );
             Ok((face, Some(data)))
         }
@@ -570,7 +655,7 @@ fn parse_font(lib: &Library, fonts: &mut DashMap<String, FontSource>, path: Path
         .and_then(|e| e.parse::<FontFormat>().ok());
 
     let (mut face, data) = open_first_face(lib, &path)?;
-    let num_faces = face.num_faces() as isize;
+    let num_faces = face.num_faces();
     for face_index in 0..num_faces {
         if face_index > 0 {
             face = open_face(lib, &path, face_index, data.as_ref())?;
@@ -598,7 +683,7 @@ fn parse_font(lib: &Library, fonts: &mut DashMap<String, FontSource>, path: Path
             }
             Entry::Vacant(v) => {
                 let key = v.key();
-                let Some((codepoints, glyphs, ranges, start, end)) = get_available_codepoints(&face) else {
+                let Some((codepoints, glyphs, ranges, start, end)) = face.codepoints() else {
                     warn!(
                         font.name = %key,
                         font.path = %path.display(),
@@ -891,18 +976,68 @@ mod tests {
     }
 
     #[test]
-    fn faces_can_be_opened_from_a_memory_mapping() {
+    fn faces_opened_from_font_data_render_the_same_glyphs_as_the_usual_route() {
         let lib = Library::init().unwrap();
-        let font_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("tests")
-            .join("fixtures")
-            .join("fonts2")
-            .join("u+3320.ttf");
-        let data = FontData::open(&font_path).unwrap();
+        let font_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fonts2/u+3320.ttf");
 
-        let face = open_face(&lib, &font_path, 0, Some(&data)).unwrap();
-        assert_eq!(face.family_name().as_deref(), Some("DummyTestFont"));
+        let in_memory = {
+            // Forces the memory route on every platform. On Linux and macOS FreeType opens this path
+            // by itself. The `FontData` is dropped at the end of this block: the face keeps its own
+            // copy of it alive.
+            let data = FontData::open(&font_path).unwrap();
+            assert_eq!(Borrow::<[u8]>::borrow(&data), std::fs::read(&font_path).unwrap());
+            open_face(&lib, &font_path, 0, Some(&data)).unwrap()
+        };
+        let (usual, _) = open_first_face(&lib, &font_path).unwrap();
+
+        assert_eq!(in_memory.family_name(), usual.family_name());
+        assert_eq!(in_memory.style_name(), usual.style_name());
+        assert_eq!(in_memory.num_faces(), usual.num_faces());
+        assert_eq!(in_memory.codepoints().unwrap().0, usual.codepoints().unwrap().0);
+
+        for face in [&in_memory, &usual] {
+            face.set_char_size().unwrap();
+        }
+        let glyph = in_memory.render_glyph(0x3320).unwrap();
+        assert_eq!(glyph.id, 0x3320);
+        assert!(
+            glyph.width > 0 && glyph.height > 0,
+            "U+3320 must be rendered, got {glyph:?}"
+        );
+        assert_eq!(glyph, usual.render_glyph(0x3320).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_font_file_cannot_be_changed_while_it_is_mapped() {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("font.ttf");
+        std::fs::copy(fixture("fonts2/u+3320.ttf"), &path).unwrap();
+
+        let data = FontData::open(&path).unwrap();
+        let write = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map(|_| ())
+            .map_err(|e| e.raw_os_error());
+        assert_eq!(
+            write,
+            Err(Some(ERROR_SHARING_VIOLATION)),
+            "the mapped file must not be writable"
+        );
+        assert_eq!(
+            std::fs::remove_file(&path).map_err(|e| e.raw_os_error()),
+            Err(Some(ERROR_SHARING_VIOLATION)),
+            "the mapped file must not be deletable"
+        );
+        assert!(std::fs::read(&path).is_ok(), "other readers are still allowed");
+
+        drop(data);
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&path).is_ok(),
+            "the file is writable again once it is no longer mapped"
+        );
     }
 
     #[test]
@@ -913,24 +1048,25 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("字体目录");
         std::fs::create_dir_all(&dir).unwrap();
-        let font_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("tests")
-            .join("fixtures")
-            .join("fonts2")
-            .join("u+3320.ttf");
-        std::fs::copy(&font_src, dir.join("测试字体.ttf")).unwrap();
+        std::fs::copy(fixture("fonts2/u+3320.ttf"), dir.join("测试字体.ttf")).unwrap();
 
         let mut sources = FontSources::default();
         sources.recursively_add_directory(dir).unwrap();
-        assert_eq!(
-            sources.get_catalog().len(),
-            1,
-            "font in a non-ASCII directory must be discovered"
-        );
+        let catalog = sources.get_catalog();
+        assert_eq!(catalog.len(), 1, "font in a non-ASCII directory must be discovered");
+        assert_eq!(catalog["DummyTestFont Regular"].family, "DummyTestFont");
 
         let glyphs = sources.get_font_range("DummyTestFont Regular", 0x3300, 0x33ff).unwrap();
-        assert!(!glyphs.is_empty(), "expected the glyph range to be served");
+        // A reply is produced even when no glyph is rendered, so look at the glyphs themselves.
+        let stack = Glyphs::decode(glyphs.as_slice()).unwrap().stacks.remove(0);
+        assert_eq!(stack.range, "13056-13311");
+        assert_eq!(stack.glyphs.len(), 1, "the font has exactly one codepoint in the range");
+        let glyph = &stack.glyphs[0];
+        assert_eq!(glyph.id, 0x3320);
+        assert!(
+            glyph.width > 0 && glyph.height > 0,
+            "U+3320 must be rendered, got {glyph:?}"
+        );
     }
 
     #[test]
@@ -967,7 +1103,7 @@ mod tests {
             // may be non-ASCII, in which case a plain `new_face` cannot open the fixture either.
             let (face, _data) = open_first_face(&lib, &font_path).unwrap();
 
-            let (_codepoints, count, _ranges, first, last) = get_available_codepoints(&face).unwrap();
+            let (_codepoints, count, _ranges, first, last) = face.codepoints().unwrap();
             assert_eq!(count, 2);
             assert_eq!(format!("U+{first:X}"), format!("U+{codepoint:X}"));
             assert_eq!(format!("U+{last:X}"), format!("U+{codepoint:X}"));
