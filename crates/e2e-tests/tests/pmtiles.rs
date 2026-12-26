@@ -13,7 +13,7 @@ use martin_e2e_tests::{
 /// which martin replaces with a `-` to keep the source id url-safe.
 fn assert_the_file_name_was_sanitized_into_the_source_id(martin: &mut Martin) {
     martin.assert_log_contains(
-        "Source was renamed: ID may only contain alpha-numeric characters or `._-` source.id.old=stamen_toner__raster_CC-BY+ODbL_z3 source.id.new=stamen_toner__raster_CC-BY-ODbL_z3",
+        "Source was renamed: ID may only contain alphanumeric characters or `._-` source.id.old=stamen_toner__raster_CC-BY+ODbL_z3 source.id.new=stamen_toner__raster_CC-BY-ODbL_z3",
     );
 }
 

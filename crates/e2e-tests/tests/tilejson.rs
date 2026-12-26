@@ -1,5 +1,7 @@
 //! Where the `tiles` URL of a `TileJSON` response gets its scheme, authority, path prefix and query string.
 
+use std::path::Path;
+
 use martin_e2e_tests::Martin;
 use rstest::rstest;
 
@@ -251,6 +253,44 @@ async fn base_path_wins_over_route_prefix() {
     assert_eq!(
         tiles_url(&martin, "/foo/webp2", &[]).await,
         "http://[ADDR]/bp/webp2/{z}/{x}/{y}"
+    );
+
+    martin.stop().await;
+}
+
+/// A source id may contain non-ASCII characters, which arrive decoded. Every branch that puts
+/// the id into the `tiles` URL has to percent-encode it again, not only the one that reuses
+/// the request path.
+#[rstest]
+#[case::without_a_prefix(&[], "/222_%E5%86%9C%E6%9D%91%E5%B1%85%E6%B0%91%E7%82%B9_%E6%B2%B3%E5%8D%97%E7%9C%81", "/222_%E5%86%9C%E6%9D%91%E5%B1%85%E6%B0%91%E7%82%B9_%E6%B2%B3%E5%8D%97%E7%9C%81")]
+#[case::with_base_path(&["--base-path", "/bp"], "/222_%E5%86%9C%E6%9D%91%E5%B1%85%E6%B0%91%E7%82%B9_%E6%B2%B3%E5%8D%97%E7%9C%81", "/bp/222_%E5%86%9C%E6%9D%91%E5%B1%85%E6%B0%91%E7%82%B9_%E6%B2%B3%E5%8D%97%E7%9C%81")]
+#[case::with_route_prefix(&["--route-prefix", "/foo"], "/foo/222_%E5%86%9C%E6%9D%91%E5%B1%85%E6%B0%91%E7%82%B9_%E6%B2%B3%E5%8D%97%E7%9C%81", "/foo/222_%E5%86%9C%E6%9D%91%E5%B1%85%E6%B0%91%E7%82%B9_%E6%B2%B3%E5%8D%97%E7%9C%81")]
+#[tokio::test]
+async fn a_non_ascii_source_id_is_percent_encoded_in_the_tiles_url(
+    #[case] args: &[&str],
+    #[case] path: &str,
+    #[case] tiles_path: &str,
+) {
+    // The test process runs in `crates/e2e-tests`; martin itself is started in the workspace root.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/geojson/properties.geojson");
+    let dir = tempfile::tempdir().expect("failed to create a temp dir");
+    std::fs::copy(fixture, dir.path().join("222_农村居民点_河南省.geojson")).expect("failed to copy the fixture");
+
+    let mut builder = Martin::builder();
+    for arg in args {
+        builder = builder.arg(*arg);
+    }
+    let mut martin = builder.arg(dir.path()).start().await.expect("failed to start martin");
+
+    let response = martin.get(path).await;
+    assert_eq!(response.status(), 200, "{}", response.text());
+    let tiles_url = response.json()["tiles"][0]
+        .as_str()
+        .expect("the tilejson has no tiles url")
+        .to_owned();
+    assert_eq!(
+        martin.redact(&tiles_url),
+        format!("http://[ADDR]{tiles_path}/{{z}}/{{x}}/{{y}}")
     );
 
     martin.stop().await;

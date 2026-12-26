@@ -13,6 +13,7 @@ use url::form_urlencoded;
 
 use crate::config::file::srv::SrvConfig;
 use crate::source::SourceEntry;
+use crate::srv::server::path_segment;
 use crate::tile_source_manager::TileSourceManager;
 
 #[derive(Deserialize)]
@@ -54,7 +55,9 @@ pub async fn get_source_info(
     // Determine the path prefix for tile URLs in TileJSON responses
     // Priority: base_path (explicit override) > route_prefix (where Martin is mounted) > X-Rewrite-URL header > request path
     let tiles_path = if let Some(prefix) = srv_config.public_path_prefix() {
-        format!("{prefix}/{}", path.source_ids)
+        // `source_ids` is the decoded path parameter, and a source id may contain non-ASCII
+        // characters (see `IdResolver::sanitise`), so it has to be percent-encoded again.
+        format!("{prefix}/{}", path_segment(&path.source_ids))
     } else {
         // Fall back to X-Rewrite-URL header if present, otherwise use request path
         req.headers()
