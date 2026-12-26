@@ -75,7 +75,7 @@ async fn every_discovered_source_and_resource_is_spelled_out() {
 
     martin.stop().await;
     martin.assert_log_contains(
-        "Source was renamed: ID may only contain alpha-numeric characters or `._-` source.id.old=stamen_toner__raster_CC-BY+ODbL_z3 source.id.new=stamen_toner__raster_CC-BY-ODbL_z3",
+        "Source was renamed: ID may only contain alphanumeric characters or `._-` source.id.old=stamen_toner__raster_CC-BY+ODbL_z3 source.id.new=stamen_toner__raster_CC-BY-ODbL_z3",
     );
     martin.assert_log_contains(
         "Ignoring duplicate font: already configured from another path font.name=Overpass Mono Regular",
