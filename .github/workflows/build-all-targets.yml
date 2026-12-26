@@ -11,6 +11,7 @@ on:
   # `workflow_dispatch` only accepts a workflow that has been activated once by some other event.
   # Until the first dispatch works, a push that edits this file itself plays that role (it happens
   # once, when this trigger is added).
+  # Activated 2026-12-27 by the first push to this branch; the push trigger can be dropped once dispatch is confirmed working.
   push:
     branches: [release/fork-martin-v2.1.0-2]
     paths: [.github/workflows/build-all-targets.yml]
