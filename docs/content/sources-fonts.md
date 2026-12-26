@@ -100,12 +100,14 @@ fonts:
 
 ### Font Paths with Non-ASCII Characters
 
-On Windows, Martin automatically falls back to opening a font file through a read-only memory mapping
-when it cannot be opened by path, e.g. when the path contains non-ASCII characters such as Chinese or
-Japanese file names or accented characters.
-Each font opened this way is reported with a
-`Opened font from a memory mapping instead of by path` log line.
+On Windows, FreeType cannot open a font file whose path contains non-ASCII characters, such as Chinese
+or Japanese file names or accented characters. Whenever FreeType cannot open a font by path, Martin loads
+the file itself and serves the font from memory instead, reporting each such font with a
+`Serving font from memory because FreeType cannot open it by path` log line.
 No ASCII-only directory junction is needed for such font directories.
+
+While such a font is loaded, its file is locked on Windows: other programs can still read it, but cannot
+modify, replace or delete it. Stop Martin before updating font files.
 
 ### Font Aliases
 

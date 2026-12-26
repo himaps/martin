@@ -119,6 +119,10 @@ _neighbourhood = ["_raster", "_tiles"]
 test-pg = ["postgres"]
 unstable-schemas = ["dep:schemars", "dep:utoipa"]
 
+[target.'cfg(windows)'.dependencies]
+# Maps font files that FreeType cannot open by path; other platforms read them into memory instead.
+memmap2 = { workspace = true, optional = true }
+
 [dependencies]
 arc-swap.workspace = true
 backon = { workspace = true, optional = true }
@@ -146,7 +150,6 @@ jxl-oxide = { workspace = true, optional = true }
 martin-tile-utils.workspace = true
 martin-tilegen = { workspace = true, optional = true }
 mbtiles = { workspace = true, optional = true }
-memmap2 = { workspace = true, optional = true }
 mln-rs = { workspace = true, optional = true }
 mlt-core = { workspace = true, optional = true }
 moka = { workspace = true, features = ["future", "quanta"] }
