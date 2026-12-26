@@ -30,8 +30,8 @@ jobs:
       id-token: write
       attestations: write
     env:
-      RELEASE_TAG_NAME: fontfix-martin-v2.1.0
-      FORK_ITERATION: '1'
+      RELEASE_TAG_NAME: fork-martin-v2.1.0-2
+      FORK_ITERATION: '2'
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -103,8 +103,8 @@ jobs:
           gh release create "$RELEASE_TAG_NAME" \
             --draft --latest=false \
             --target "$GITHUB_SHA" \
-            --title "Martin 2.1.0 + non-ASCII font path fix (fork build)" \
-            --notes "Built by build-all-targets.yml and packaged by package-release.yml from commit $GITHUB_SHA (branch ${{ github.ref_name }}). Contains the fix(fonts) commit: open font files through a memory mapping when the path is not ASCII-safe. Archives are named <tool>-<version>-fork.<n>-<target>. macOS and FreeBSD builds are not published." \
+            --title "Martin 2.1.0 + non-ASCII font path fix + Unicode source ids (fork build 2)" \
+            --notes "Built by build-all-targets.yml and packaged by package-release.yml from commit $GITHUB_SHA (branch ${{ github.ref_name }}). Contains two fork fixes: open font files through a memory mapping when the path is not ASCII-safe, and keep Unicode letters and digits in source ids. Archives are named <tool>-<version>-fork.<n>-<target>. macOS and FreeBSD builds are not published." \
             target/files/*
 
       - name: Save the packaged binaries as a workflow artifact
