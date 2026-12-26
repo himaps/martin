@@ -1,9 +1,9 @@
-# Build every release target with the official build-binary.yml reusable
-# workflow (same runner labels, zig version, flags and packaging as
-# rust.yml + release.yml use for a martin-v* release), then package the
-# result with the official justfile recipes and attach it to a *draft*
-# release plus a workflow artifact. A draft release does not fire the
-# `release: published` event, so ci.yml does not re-run the whole matrix.
+# Build the release targets this fork publishes (Windows, Linux and Debian)
+# with the official build-binary.yml reusable workflow (same runner labels,
+# zig version, flags and packaging as rust.yml + release.yml use for a
+# martin-v* release), then package the result with the official justfile
+# recipes, give the archives their fork-specific names and attach them to a
+# draft release plus a workflow artifact. macOS and FreeBSD are not built.
 name: Build all release targets
 
 on:
@@ -53,26 +53,6 @@ jobs:
     uses: $/.github/workflows/build-binary.yml
     with: { target: aarch64-unknown-linux-musl, os: ubuntu-26.04, zig: true }
 
-  build-freebsd:
-    uses: $/.github/workflows/build-binary.yml
-    with: { target: x86_64-unknown-freebsd, os: ubuntu-26.04, zig: true }
-
-  build-freebsd-legacycpu:
-    uses: $/.github/workflows/build-binary.yml
-    with: { target: x86_64-unknown-freebsd, os: ubuntu-26.04, zig: true, legacy_cpu: true }
-
-  build-freebsd-arm:
-    uses: $/.github/workflows/build-binary.yml
-    with: { target: aarch64-unknown-freebsd, os: ubuntu-26.04, zig: true }
-
-  build-darwin:
-    uses: $/.github/workflows/build-binary.yml
-    with: { target: aarch64-apple-darwin, os: macos-latest }
-
-  build-darwin-full:
-    uses: $/.github/workflows/build-binary.yml
-    with: { target: aarch64-apple-darwin, os: macos-latest, full: true }
-
   build-deb:
     uses: $/.github/workflows/build-binary.yml
     with: { target: debian-x86_64, os: ubuntu-22.04 }
@@ -89,11 +69,6 @@ jobs:
       - build-linux-musl
       - build-linux-musl-legacycpu
       - build-linux-musl-arm
-      - build-freebsd
-      - build-freebsd-legacycpu
-      - build-freebsd-arm
-      - build-darwin
-      - build-darwin-full
       - build-deb
     runs-on: ubuntu-26.04
     timeout-minutes: 90
@@ -103,6 +78,7 @@ jobs:
       attestations: write
     env:
       RELEASE_TAG_NAME: fontfix-martin-v2.1.0
+      FORK_ITERATION: '1'
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -138,6 +114,9 @@ jobs:
             just package-assets "$target"
           done
 
+      - name: Name the archives
+        run: bash .github/files/release-names.sh target/files
+
       - name: Attest build provenance
         id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -152,8 +131,8 @@ jobs:
           gh release create "$RELEASE_TAG_NAME" \
             --draft --latest=false \
             --target "$GITHUB_SHA" \
-            --title "Martin 2.1.0 + non-ASCII font path fix (CI build)" \
-            --notes "Built by build-all-targets.yml from commit $GITHUB_SHA (branch ${{ github.ref_name }}). Contains the fix(fonts) commit: open font files through a memory mapping when the path is not ASCII-safe. This is a draft release: publishing it later will trigger the normal ci.yml run on this fork." \
+            --title "Martin 2.1.0 + non-ASCII font path fix (fork build)" \
+            --notes "Built by build-all-targets.yml from commit $GITHUB_SHA (branch ${{ github.ref_name }}). Contains the fix(fonts) commit: open font files through a memory mapping when the path is not ASCII-safe. Archives are named <tool>-<version>-fork.<n>-<target>. macOS and FreeBSD builds are not published." \
             target/files/*
 
       - name: Save the packaged binaries as a workflow artifact
