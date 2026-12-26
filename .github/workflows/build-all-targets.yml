@@ -8,6 +8,12 @@ name: Build all release targets
 
 on:
   workflow_dispatch:
+  # `workflow_dispatch` only accepts a workflow that has been activated once by some other event.
+  # Until the first dispatch works, a push that edits this file itself plays that role (it happens
+  # once, when this trigger is added).
+  push:
+    branches: [release/fork-martin-v2.1.0-2]
+    paths: [.github/workflows/build-all-targets.yml]
 
 concurrency:
   group: build-all-targets
