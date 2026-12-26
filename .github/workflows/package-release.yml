@@ -1,0 +1,112 @@
+# Recovery lane: package release archives from build artifacts of one or more
+# existing workflow runs (comma-separated run ids), using the official
+# release.yml packaging steps and justfile recipes verbatim. Used when a
+# full-matrix run has to be assembled from several runs.
+name: Package release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_ids:
+        description: 'Comma-separated Actions run ids whose build-* artifacts to merge'
+        required: true
+        type: string
+  push:
+    branches: [ci/all-release-targets]
+    paths: [.github/workflows/package-release.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package and attach to draft release
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      RELEASE_TAG_NAME: fontfix-martin-v2.1.0
+      FORK_ITERATION: '1'
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: $/.github/actions/setup-rust
+        with: { tools: 'just,cargo-cyclonedx' }
+      - name: Download syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - name: Put syft on the PATH
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: dirname "$SYFT_CMD" >> "$GITHUB_PATH"
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          output-file: martin.spdx.json
+          format: spdx-json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Download build artifacts from the given runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_IDS: ${{ inputs.run_ids }}
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          for id in $(tr ',' ' ' <<< "$RUN_IDS"); do
+            echo "Downloading build-* artifacts from run $id"
+            while read -r name aid; do
+              [ -n "$name" ] || continue
+              echo "  $name ($aid)"
+              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$name.zip"
+              unzip -q -o "$name.zip" -d "target/$name"
+              rm "$name.zip"
+            done < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" --paginate \
+                     --jq '.artifacts[] | select(.name | startswith("build-")) | "\(.name) \(.id)"')
+          done
+          ls -la target/
+
+      - name: Package
+        run: |
+          set -x
+
+          for dir in target/build-*; do
+            target="${dir#target/build-}"
+            # runs from before macOS and FreeBSD were dropped may still hold their artifacts
+            case "$target" in *apple-darwin*|*freebsd*) continue ;; esac
+            mv "$dir" "target/$target"
+            just package-assets "$target"
+          done
+
+      - name: Name the archives
+        run: bash .github/files/release-names.sh target/files
+
+      - name: Attest build provenance
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with: { subject-path: 'target/files/*' }
+      - name: Copy the attestation bundle
+        run: cp "${{ steps.attest.outputs.bundle-path }}" target/provenance.json
+
+      - name: Create the draft release with all archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG_NAME" \
+            --draft --latest=false \
+            --target "$GITHUB_SHA" \
+            --title "Martin 2.1.0 + non-ASCII font path fix (fork build)" \
+            --notes "Built by build-all-targets.yml and packaged by package-release.yml from commit $GITHUB_SHA (branch ${{ github.ref_name }}). Contains the fix(fonts) commit: open font files through a memory mapping when the path is not ASCII-safe. Archives are named <tool>-<version>-fork.<n>-<target>. macOS and FreeBSD builds are not published." \
+            target/files/*
+
+      - name: Save the packaged binaries as a workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: 'release-files', path: 'target/files/*' }
